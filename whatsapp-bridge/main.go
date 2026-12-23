@@ -802,6 +802,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 func main() {
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
+
+	// --test-alert sends one clearly marked test message to telert and exits.
+	if len(os.Args) > 1 && os.Args[1] == "--test-alert" {
+		NewAlerter(logger).Send("TEST: WhatsApp bridge alert", "This is a test of the bridge outage alert. No action needed.")
+		return
+	}
 	logger.Infof("Starting WhatsApp client...")
 
 	// Create database connection for storing session data
@@ -847,6 +853,10 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// Outage alerting (telert) and exit on unrecoverable connection failures
+	alerter := NewAlerter(logger)
+	client.AddEventHandler(alerter.HandleEvent)
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
@@ -863,6 +873,8 @@ func main() {
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+		case *events.ClientOutdated:
+			logger.Errorf("Client outdated (405): bump go.mau.fi/whatsmeow and rebuild")
 		}
 	})
 
@@ -903,18 +915,26 @@ func main() {
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
-			return
+			// Exit so pm2 retries; the outage start is persisted, so a
+			// failure that lasts across restarts still alerts once.
+			alerter.MarkDown()
+			alerter.CheckLongDisconnect()
+			os.Exit(1)
 		}
 		connected <- true
 	}
 
-	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
-
-	if !client.IsConnected() {
-		logger.Errorf("Failed to establish stable connection")
-		return
+	// Wait for the connection to come up. Fatal failures (405, logout) exit
+	// from the event handler; anything else is left to auto-reconnect and
+	// the watchdog below.
+	for i := 0; i < 15 && !(client.IsConnected() && client.IsLoggedIn()); i++ {
+		time.Sleep(time.Second)
 	}
+	if !client.IsConnected() {
+		logger.Warnf("Not connected yet; relying on auto-reconnect")
+		alerter.MarkDown()
+	}
+	go alerter.Watch(client)
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
